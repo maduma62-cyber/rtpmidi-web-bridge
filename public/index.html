@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>RTP-MIDI Web Bridge — Full</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<header>
+  <h1>🎹 RTP-MIDI Web Bridge</h1>
+  <div id="status">Connecting...</div>
+</header>
+
+<main>
+  <aside class="panel">
+    <section class="card">
+      <h3>Devices</h3>
+      <div class="row">
+        <label>Input</label>
+        <select id="midiIn"></select>
+      </div>
+      <div class="row">
+        <label>Output</label>
+        <select id="midiOut"></select>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>Peers</h3>
+      <div class="row">
+        <input id="peerName" placeholder="friendly name" />
+        <input id="peerAddress" placeholder="IP (e.g. 192.168.1.10)" />
+        <input id="peerPort" placeholder="Port (e.g. 5004)" />
+      </div>
+      <div class="row">
+        <button id="addPeerBtn">Add Peer</button>
+      </div>
+      <div id="peersList" class="peers"></div>
+    </section>
+
+    <section class="card">
+      <h3>Channels</h3>
+      <div id="channelsGrid"></div>
+    </section>
+
+    <section class="card">
+      <h3>Recorder</h3>
+      <div class="row">
+        <button id="recStart">Start</button>
+        <button id="recStop" disabled>Stop</button>
+        <button id="download" disabled>Download .mid</button>
+      </div>
+      <div id="recTime">00:00.000</div>
+      <p class="note">Type 1 MIDI: one track per peer + local input track.</p>
+    </section>
+
+    <section class="card">
+      <h3>Config</h3>
+      <div class="row">
+        <button id="saveConfig">Save UI config</button>
+        <button id="clearConfig">Clear saved config</button>
+      </div>
+    </section>
+  </aside>
+
+  <section class="logcard">
+    <h3>Live Log</h3>
+    <div id="log" class="log"></div>
+  </section>
+</main>
+
+<script>
+// ---------------- Globals & state ----------------
+const statusEl = document.getElementById('status');
+const midiInSel = document.getElementById('midiIn');
+const midiOutSel = document.getElementById('midiOut');
+const peersListEl = document.getElementById('peersList');
+const addPeerBtn = document.getElementById('addPeerBtn');
+const peerNameEl = document.getElementById('peerName');
+const peerAddressEl = document.getElementById('peerAddress');
+const peerPortEl = document.getElementById('peerPort');
+const channelsGrid = document.getElementById('channelsGrid');
+const logEl = document.getElementById('log');
+
+const recStartBtn = document.getElementById('recStart');
+const recStopBtn = document.getElementById('recStop');
+const downloadBtn = document.getElementById('download');
+const recTimeEl = document.getElementById('recTime');
+
+const ws = new WebSocket(`ws://${location.host}`);
+let midiAccess, midiInputs = [], midiOutputs = [], currentInput = null, currentOutput = null;
+
+// peersState: key -> { name, address, port, log, forward, connected }
+const peersState = {};
+// channelState: 0..15 -> { log, forward }
+const channelState = {};
+for (let i=0;i<16;i++) channelState[i] = { log: true, forward: true };
+
+// Recording (multitrack)
+let recording = false;
+let recordStart = 0;
+let tracksEvents = {}; // key (peerKey or "__local__") -> [{deltaMs, bytes, ts}]
+const TICKS_PER_QUARTER = 480;
+const DEFAULT_TEMPO_US = 500000; // 120 BPM
+
+// ---------------- Utilities ----------------
+function log(msg, cls='') {
+  const d = document.createElement('div');
+  d.textContent = msg;
+  if (cls) d.className = cls;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function msToTime(ms) {
+  const s = Math.floor(ms/1000);
+  const mm = String(Math.floor(s/60)).padStart(2,'0');
+  const ss = String(s%60).padStart(2,'0');
+  const mss = String(ms%1000).padStart(3,'0');
+  return `${mm}:${ss}.${mss}`;
+}
+
+// ---------------- WebSocket ----------------
+ws.onopen = () => {
+  statusEl.textContent = 'WS connected';
+  log('WS connected', 'info');
+  ws.send(JSON.stringify({ type: 'listPeers' }));
+};
+ws.onclose = () => { statusEl.textContent = 'WS disconnected'; log('WS disconnected','warn'); };
+ws.onerror = (e) => { statusEl.textContent = 'WS error'; console.warn(e); };
+
+ws.onmessage = (ev) => {
+  const obj = JSON.parse(ev.data);
+  if (obj.type === 'peers') {
+    renderPeers(obj.peers);
+    return;
+  }
+  if (obj.type === 'midi') {
+    handleIncomingMidi(obj);
+  }
+};
+
+// ---------------- Peer UI / dynamic add/remove ----------------
+addPeerBtn.onclick = () => {
+  const address = peerAddressEl.value.trim();
+  const port = Number(peerPortEl.value.trim()) || 5004;
+  const name = (peerNameEl.value.trim() || `${address}:${port}`);
+  if (!address) { alert('Enter IP address'); return; }
+  ws.send(JSON.stringify({ type: 'addPeer', address, port, name }));
+  peerAddressEl.value = '';
+  peerPortEl.value = '';
+  peerNameEl.value = '';
+};
+
+function renderPeers(list) {
+  peersListEl.innerHTML = '';
+  for (const p of list) {
+    const key = p.key;
+    if (!peersState[key]) peersState[key] = { name: p.name, address: p.address, port: p.port, log: true, forward: true, connected: p.connected };
+    else peersState[key].connected = p.connected;
+    const row = document.createElement('div');
+    row.className = 'peerRow';
+    row.innerHTML = `
+      <div class="peerInfo">
+        <div class="peerName">${p.name}</div>
+        <div class="peerAddr">${p.address}:${p.port} ${p.connected? '(connected)':'(not connected)'}</div>
+      </div>
+      <div class="peerControls">
+        <label>Log <input type="checkbox" data-key="${key}" data-mode="log" ${peersState[key].log ? 'checked':''}></label>
+        <label>Fwd <input type="checkbox" data-key="${key}" data-mode="forward" ${peersState[key].forward ? 'checked':''}></label>
+        <button data-key="${key}" class="removePeerBtn">Remove</button>
+      </div>
+    `;
+    peersListEl.appendChild(row);
+  }
+  // hook controls
+  peersListEl.querySelectorAll('input[type=checkbox]').forEach(cb => {
+    cb.onchange = (e) => {
+      const k = e.target.dataset.key; const m = e.target.dataset.mode;
+      peersState[k][m] = e.target.checked;
+      log(`${m.toUpperCase()} ${peersState[k].name} = ${e.target.checked}`, 'info');
+      saveUIConfig();
+    };
+  });
+  peersListEl.querySelectorAll('.removePeerBtn').forEach(btn => {
+    btn.onclick = (e) => {
+      const k = btn.dataset.key;
+      ws.send(JSON.stringify({ type: 'removePeer', key: k }));
+      delete peersState[k];
+    };
+  });
+  saveUIConfig();
+}
+
+// ---------------- Channels UI ----------------
+function renderChannelsUI() {
+  channelsGrid.innerHTML = '';
+  for (let ch=0; ch<16; ch++) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'channelCell';
+    wrapper.innerHTML = `<div class="chLabel">Ch ${ch+1}</div>
+      <label>Log <input type="checkbox" data-ch="${ch}" data-mode="log" checked></label>
+      <label>Fwd <input type="checkbox" data-ch="${ch}" data-mode="forward" checked></label>`;
+    channelsGrid.appendChild(wrapper);
+  }
+  channelsGrid.querySelectorAll('input[type=checkbox]').forEach(cb => {
+    cb.onchange = (e) => {
+      const ch = Number(e.target.dataset.ch); const m = e.target.dataset.mode;
+      channelState[ch][m] = e.target.checked;
+      log(`Channel ${ch+1} ${m} = ${e.target.checked}`,'info');
+      saveUIConfig();
+    };
+  });
+}
+renderChannelsUI();
+
+// ---------------- Web MIDI ----------------
+if (navigator.requestMIDIAccess) {
+  navigator.requestMIDIAccess({ sysex:false }).then(onMIDISuccess).catch(err => {
+    statusEl.textContent = 'MIDI access error';
+    console.error(err);
+  });
+} else {
+  statusEl.textContent = 'Web MIDI not supported';
+}
+
+function populateSelect(sel, items) {
+  sel.innerHTML = '';
+  items.forEach((p,i) => {
+    const opt = document.createElement('option');
+    opt.value = i; opt.textContent = p.name;
+    sel.appendChild(opt);
+  });
+}
+
+function onMIDISuccess(access) {
+  midiAccess = access;
+  midiInputs = Array.from(access.inputs.values());
+  midiOutputs = Array.from(access.outputs.values());
+  populateSelect(midiInSel, midiInputs);
+  populateSelect(midiOutSel, midiOutputs);
+  if (midiInputs[0]) selectInput(midiInputs[0]);
+  if (midiOutputs[0]) selectOutput(midiOutputs[0]);
+
+  midiInSel.onchange = () => selectInput(midiInputs[midiInSel.value]);
+  midiOutSel.onchange = () => selectOutput(midiOutputs[midiOutSel.value]);
+
+  access.onstatechange = () => {
+    midiInputs = Array.from(access.inputs.values());
+    midiOutputs = Array.from(access.outputs.values());
+    populateSelect(midiInSel, midiInputs);
+    populateSelect(midiOutSel, midiOutputs);
+  };
+
+  // restore saved selection if any
+  restoreUIConfig();
+}
+
+function selectInput(inp) {
+  if (currentInput) currentInput.onmidimessage = null;
+  currentInput = inp;
+  if (!inp) return;
+  log(`Selected input: ${inp.name}`,'info');
+  inp.onmidimessage = (e) => {
+    const bytes = Array.from(e.data);
+    // always forward local input to server (network)
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type:'midi', data: bytes }));
+    // record under "__local__" track
+    recordEvent('__local__', bytes);
+    // log
+    log(`LOCAL → OUT ${bytes.map(b=>b.toString(16).padStart(2,'0')).join(' ')}`,'out');
+  };
+}
+
+function selectOutput(out) {
+  currentOutput = out;
+  if (out) log(`Selected output: ${out.name}`,'info');
+}
+
+// ---------------- Incoming RTP-MIDI handling ----------------
+function handleIncomingMidi(obj) {
+  const data = obj.data;
+  const src = obj.src || obj.name || 'unknown';
+  const peerKey = src;
+  const peerCfg = peersState[peerKey] || { log: true, forward: true, name: obj.name || peerKey };
+
+  const status = data[0] || 0;
+  const ch = status & 0x0f;
+  const chCfg = channelState[ch] || { log:true, forward:true };
+
+  // Logging
+  if (peerCfg.log && chCfg.log) {
+    const hex = data.map(b => b.toString(16).padStart(2,'0')).join(' ');
+    log(`← IN [${peerCfg.name}] Ch ${ch+1} ${hex}`, 'in');
+  }
+
+  // Record into the peer's track
+  recordEvent(peerKey, data);
+
+  // Forward to local output if allowed
+  if (peerCfg.forward && chCfg.forward && currentOutput) {
+    try { currentOutput.send(new Uint8Array(data)); }
+    catch(e) { console.warn('send output error', e); }
+  }
+}
+
+// ---------------- Recording (Type 1 multitrack) ----------------
+function recordEvent(trackKey, bytes) {
+  if (!recording) return;
+  if (!tracksEvents[trackKey]) tracksEvents[trackKey] = [];
+  const now = performance.now();
+  const lastTs = tracksEvents[trackKey].length ? tracksEvents[trackKey][tracksEvents[trackKey].length-1].absTs : recordStart;
+  const absTs = now;
+  const deltaMs = tracksEvents[trackKey].length ? Math.round(absTs - (tracksEvents[trackKey][tracksEvents[trackKey].length-1].absTs)) : Math.round(absTs - recordStart);
+  tracksEvents[trackKey].push({ deltaMs, bytes: Array.from(bytes), absTs });
+}
+
+// recording controls
+recStartBtn.onclick = () => {
+  recording = true;
+  recordStart = performance.now();
+  tracksEvents = {}; // reset
+  recStartBtn.disabled = true;
+  recStopBtn.disabled = false;
+  downloadBtn.disabled = true;
+  recTimer = setInterval(()=> {
+    recTimeEl.textContent = msToTime(Math.round(performance.now()-recordStart));
+  }, 100);
+  log('Recording started','info');
+};
+
+recStopBtn.onclick = () => {
+  recording = false;
+  recStartBtn.disabled = false;
+  recStopBtn.disabled = true;
+  downloadBtn.disabled = Object.keys(tracksEvents).length === 0;
+  clearInterval(recTimer);
+  log('Recording stopped','info');
+  recTimeEl.textContent = msToTime(Math.round(performance.now()-recordStart));
+};
+
+downloadBtn.onclick = () => {
+  const blob = buildType1MidiFile(tracksEvents, TICKS_PER_QUARTER, DEFAULT_TEMPO_US);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `rtpmidi_recording_${new Date().toISOString().replace(/[:.]/g,'-')}.mid`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+};
+
+// Build Type 1 MIDI file:
+// tracksEvents: { trackKey -> [{deltaMs, bytes, absTs}, ...] }
+// We'll create: track 0 = tempo/meta, then one track per trackKey in tracksEvents
+function buildType1MidiFile(tracksEvents, ticksPerQuarter, tempoUsPerQuarter) {
+  // helpers
+  const write32 = (n) => new Uint8Array([(n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255]);
+  const write16 = (n) => new Uint8Array([(n>>>8)&255,n&255]);
+  const writeVarLen = (n) => {
+    let buffer = n & 0x7F;
+    n >>= 7;
+    while (n > 0) {
+      buffer <<= 8;
+      buffer |= ((n & 0x7F) | 0x80);
+      n >>= 7;
+    }
+    const bytes = [];
+    while (true) {
+      bytes.push(buffer & 0xFF);
+      if (buffer & 0x80) buffer >>= 8;
+      else break;
+    }
+    return new Uint8Array(bytes.reverse());
+  };
+
+  // Header chunk MThd
+  const trackKeys = Object.keys(tracksEvents);
+  const nTracks = 1 + trackKeys.length; // tempo track + one track per recorded source
+  const header = [
+    ...[0x4D,0x54,0x68,0x64], ...write32(6),
+    ...write16(1), // format 1
+    ...write16(nTracks),
+    ...write16(ticksPerQuarter)
+  ];
+
+  // Track 0: tempo + sequence name meta event
+  let track0 = [];
+  // delta 0, sequence/track name meta
+  const name = "rtpmidi tempo track";
+  track0.push(...[0x00, 0xFF, 0x03, name.length, ...Array.from(new TextEncoder().encode(name))]);
+  // tempo meta
+  track0.push(...[0x00, 0xFF, 0x51, 0x03,
+    (tempoUsPerQuarter>>16)&255, (tempoUsPerQuarter>>8)&255, tempoUsPerQuarter&255
+  ]);
+  // end of track 0
+  track0.push(...[0x00, 0xFF, 0x2F, 0x00]);
+
+  // helper to convert ms delta -> ticks
+  const msPerQuarter = tempoUsPerQuarter / 1000;
+  const msToTicks = (ms) => Math.round(ms * ticksPerQuarter / msPerQuarter);
+
+  // build tracks for each trackKey
+  const trackChunks = [];
+  for (const key of trackKeys) {
+    const evs = tracksEvents[key] || [];
+    const data = [];
+    // optional: add track name meta event
+    const tname = (key === '__local__') ? 'local_input' : key;
+    data.push(...[0x00, 0xFF, 0x03, tname.length, ...Array.from(new TextEncoder().encode(tname))]);
+    // iterate events: for each event write delta (in ticks) as varlen, then raw midi bytes
+    for (let i=0;i<evs.length;i++) {
+      const e = evs[i];
+      const ticks = msToTicks(e.deltaMs);
+      const varb = Array.from(writeVarLen(ticks));
+      data.push(...varb);
+      data.push(...e.bytes);
+    }
+    // end of track
+    data.push(...[0x00, 0xFF, 0x2F, 0x00]);
+    // track header
+    const trackHeader = [...[0x4D,0x54,0x72,0x6B], ...write32(data.length)];
+    trackChunks.push(new Uint8Array([...trackHeader, ...data]));
+  }
+
+  // assemble full MIDI bytes
+  const all = [new Uint8Array(header), new Uint8Array([0x4D,0x54,0x72,0x6B,...write32(track0.length), ...track0])];
+  for (const t of trackChunks) all.push(t);
+  const size = all.reduce((s,a)=>s+a.length,0);
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const a of all) {
+    out.set(a, offset);
+    offset += a.length;
+  }
+  return new Blob([out], { type: 'audio/midi' });
+}
+
+// ---------------- Persistent UI config (localStorage) ----------------
+function saveUIConfig() {
+  const cfg = {
+    peers: Object.entries(peersState).map(([k,v])=>({ key:k, name:v.name, address:v.address, port:v.port, log:v.log, forward:v.forward })),
+    channels: channelState
+  };
+  localStorage.setItem('rtpmidi_ui_cfg', JSON.stringify(cfg));
+  log('UI config saved','info');
+}
+
+function restoreUIConfig() {
+  const raw = localStorage.getItem('rtpmidi_ui_cfg');
+  if (!raw) return;
+  try {
+    const cfg = JSON.parse(raw);
+    // restore peers (note: we still request server peers list, but add UI entries)
+    if (Array.isArray(cfg.peers)) {
+      for (const p of cfg.peers) {
+        peersState[p.key] = { name:p.name, address:p.address, port:p.port, log: p.log, forward: p.forward };
+        // optionally request server to ensure peer exists
+        ws.send(JSON.stringify({ type:'addPeer', address:p.address, port:p.port, name:p.name }));
+      }
+    }
+    // channels
+    if (cfg.channels) {
+      for (const ch in cfg.channels) {
+        channelState[ch] = cfg.channels[ch];
+      }
+    }
+    renderChannelsUIFromState();
+  } catch (e) { console.warn('restore UI cfg failed', e); }
+}
+
+function renderChannelsUIFromState() {
+  // re-render channel UI checkboxes to match channelState preferences
+  const checkboxes = channelsGrid.querySelectorAll('input[type=checkbox]');
+  checkboxes.forEach(cb => {
+    const ch = Number(cb.dataset.ch);
+    const mode = cb.dataset.mode;
+    cb.checked = !!channelState[ch][mode];
+  });
+}
+
+// Save / clear buttons
+document.getElementById('saveConfig').onclick = saveUIConfig;
+document.getElementById('clearConfig').onclick = () => {
+  localStorage.removeItem('rtpmidi_ui_cfg');
+  location.reload();
+};
+
+// helper: render channels UI initial state (recreate checkboxes dataset)
+(function initChannelsCheckboxes() {
+  const inputs = channelsGrid.querySelectorAll('input[type=checkbox]');
+  // nothing to do because we already rendered channel cells earlier.
+})();
+
+log('UI ready');
+
+</script>
+</body>
+</html>

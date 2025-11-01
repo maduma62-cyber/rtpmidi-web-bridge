@@ -1,0 +1,30 @@
+:root{
+  --bg:#0b0f14; --card:#0f1720; --muted:#99a0a6; --accent:#ffcc00;
+  --in:#00e676; --out:#29b6f6; --info:#ffcc00; --warn:#ff9100; --err:#ff5252;
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:#e8eef2;padding:14px}
+header{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+h1{margin:0;color:var(--accent)}
+#status{background:#0b1220;padding:6px;border-radius:6px;font-size:0.95rem}
+main{display:flex;gap:12px}
+.panel{width:360px}
+.card{background:var(--card);padding:12px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,0.6);margin-bottom:12px}
+.row{display:flex;gap:8px;align-items:center;margin-top:8px}
+input[type=text], input, select{padding:8px;border-radius:6px;border:1px solid #223;background:#071017;color:#eaf2f7}
+button{padding:8px 10px;border-radius:6px;border:none;background:#1b2833;color:#fff;cursor:pointer}
+button:disabled{opacity:0.5;cursor:not-allowed}
+.peers{max-height:220px;overflow:auto;margin-top:8px}
+.peerRow{display:flex;justify-content:space-between;align-items:center;padding:8px;border-bottom:1px solid rgba(255,255,255,0.02)}
+.peerName{font-weight:600}
+.peerAddr{font-size:0.85rem;color:var(--muted)}
+.peerControls label{margin-right:6px}
+.channelCell{background:#061018;padding:8px;border-radius:6px;font-size:0.9rem;margin-bottom:6px}
+.logcard{flex:1}
+.log{height:86vh;overflow:auto;background:#05080a;padding:12px;border-radius:8px;font-family:monospace;font-size:0.9rem}
+.log .in{color:var(--in)}
+.log .out{color:var(--out)}
+.log .info{color:var(--info)}
+.log .warn{color:var(--warn)}
+.log .error{color:var(--err)}
+.note{color:var(--muted);font-size:0.9rem;margin-top:8px}
